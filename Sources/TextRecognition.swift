@@ -6,28 +6,55 @@ import Vision
 
 enum TextRecognizer {
     /// Recognizes the text in an image, line by line in reading order. Calls back on the main queue.
+    ///
+    /// Tries the accurate model first. On some Macs it fails inside the system's ML runtime
+    /// (an "e5rt" error) or takes a very long time to load, so after an error or a few seconds
+    /// it falls back to the fast model, which doesn't depend on it.
     static func recognize(_ image: CGImage, completion: @escaping (String) -> Void) {
-        let request = VNRecognizeTextRequest { req, _ in
-            let lines = (req.results as? [VNRecognizedTextObservation] ?? [])
-                .compactMap { obs -> (CGRect, String)? in
-                    guard let text = obs.topCandidates(1).first?.string else { return nil }
-                    return (obs.boundingBox, text)
-                }
-            let text = join(lines)
+        let lock = NSLock()
+        var finished = false
+        func finish(_ text: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !finished else { return }
+            finished = true
             DispatchQueue.main.async { completion(text) }
         }
-        request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = true
-        if #available(macOS 13.0, *) { request.automaticallyDetectsLanguage = true }
-        // Screenshots often have small UI text.
-        request.minimumTextHeight = 0
-        DispatchQueue.global(qos: .userInitiated).async {
-            do {
-                try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
-            } catch {
-                DispatchQueue.main.async { completion("") }
+        func fallback() {
+            DispatchQueue.global(qos: .userInitiated).async {
+                finish((try? run(image, level: .fast)) ?? "")
             }
         }
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let text = try run(image, level: .accurate)
+                // An empty result from the accurate model is trusted only if it ran fine.
+                finish(text)
+            } catch {
+                fallback()
+            }
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
+            lock.lock()
+            let pending = !finished
+            lock.unlock()
+            if pending { fallback() }
+        }
+    }
+
+    private static func run(_ image: CGImage, level: VNRequestTextRecognitionLevel) throws -> String {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = level
+        request.usesLanguageCorrection = level == .accurate
+        if #available(macOS 13.0, *), level == .accurate { request.automaticallyDetectsLanguage = true }
+        // Screenshots often have small UI text.
+        request.minimumTextHeight = 0
+        try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+        let lines = (request.results ?? []).compactMap { obs -> (CGRect, String)? in
+            guard let text = obs.topCandidates(1).first?.string else { return nil }
+            return (obs.boundingBox, text)
+        }
+        return join(lines)
     }
 
     /// Orders the recognized lines top to bottom, then left to right. Lines that sit on the same row
@@ -43,9 +70,17 @@ enum TextRecognizer {
                 rows.append([line])
             }
         }
-        return rows
-            .map { $0.sorted { $0.0.minX < $1.0.minX }.map(\.1).joined(separator: "\t") }
-            .joined(separator: "\n")
+        // Pieces close together on a row are words of one line (space); far apart, they're columns (tab).
+        return rows.map { row -> String in
+            let items = row.sorted { $0.0.minX < $1.0.minX }
+            var out = items.first?.1 ?? ""
+            for (prev, cur) in zip(items, items.dropFirst()) {
+                let gap = cur.0.minX - prev.0.maxX
+                out += (gap > max(prev.0.height, cur.0.height) * 2 ? "\t" : " ") + cur.1
+            }
+            return out
+        }
+        .joined(separator: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
